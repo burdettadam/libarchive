@@ -57,6 +57,7 @@ struct gzip {
 	unsigned char	*out_block;
 	size_t		 out_block_size;
 	unsigned long	 crc;
+	uint32_t	 total_out;
 	uint32_t	 mtime;
 	char		*name;
 	char		 eof; /* True = found end of compressed data. */
@@ -345,6 +346,7 @@ consume_header(struct archive_read_filter *f)
 
 	/* Initialize CRC accumulator. */
 	gzip->crc = __archive_crc32(0L, NULL, 0);
+	gzip->total_out = 0;
 
 	/* Initialize compression library. */
 	gzip->stream.next_in = (unsigned char *)(uintptr_t)
@@ -423,7 +425,13 @@ consume_trailer(struct archive_read_filter *f)
 		return (ARCHIVE_FATAL);
 	}
 
-	/* XXX TODO: Verify the length and CRC. */
+	/* RFC 1952: CRC32 and ISIZE (uncompressed size modulo 2^32). */
+	if (archive_le32dec(p) != (uint32_t)gzip->crc ||
+	    archive_le32dec(p + 4) != gzip->total_out) {
+		archive_set_error(&f->archive->archive,
+		    ARCHIVE_ERRNO_MISC, "Invalid gzip trailer");
+		return (ARCHIVE_FATAL);
+	}
 
 	/* We've verified the trailer, so consume it now. */
 	__archive_read_filter_consume(f->upstream, 8);
@@ -436,6 +444,8 @@ gzip_filter_read(struct archive_read_filter *f, const void **p)
 {
 	struct gzip *gzip = f->data;
 	size_t decompressed;
+	unsigned char *out;
+	uInt produced;
 	ssize_t avail_in, max_in;
 	int ret;
 
@@ -477,7 +487,11 @@ gzip_filter_read(struct archive_read_filter *f, const void **p)
 		gzip->stream.avail_in = (uInt)avail_in;
 
 		/* Decompress and consume some of that data. */
+		out = gzip->stream.next_out;
 		ret = inflate(&(gzip->stream), 0);
+		produced = (uInt)(gzip->stream.next_out - out);
+		gzip->crc = __archive_crc32(gzip->crc, out, produced);
+		gzip->total_out += (uint32_t)produced;
 		switch (ret) {
 		case Z_OK: /* Decompressor made some progress. */
 			__archive_read_filter_consume(f->upstream,
