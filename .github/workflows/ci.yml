@@ -51,7 +51,15 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
     - name: Install dependencies
-      run: ./build/ci/github_actions/install-macos-dependencies.sh
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+      run: |
+        # Autotools does not need CMake; keep the runner's existing packages.
+        for formula in autoconf automake libtool pkgconf xz lz4 zstd libxml2 openssl; do
+          if ! brew list --versions "$formula" >/dev/null 2>&1; then
+            brew install "$formula"
+          fi
+        done
     - name: Configure Homebrew paths
       run: |
         echo "CFLAGS=-I$(brew --prefix)/include" >> "$GITHUB_ENV"
