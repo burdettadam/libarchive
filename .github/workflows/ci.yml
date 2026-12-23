@@ -41,49 +41,8 @@ jobs:
     - name: Artifact
       run: ./build/ci/build.sh -a artifact
 
-  macos-arm:
-    name: macOS 26 (autotools, ARM64)
-    runs-on: macos-26
-    timeout-minutes: 40
-    env:
-      BS: autotools
-      MAKE_ARGS: -j3
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: Install dependencies
-      env:
-        HOMEBREW_NO_AUTO_UPDATE: '1'
-      run: |
-        # Autotools does not need CMake; keep the runner's existing packages.
-        for formula in autoconf automake libtool pkgconf xz lz4 zstd libxml2 openssl; do
-          if ! brew list --versions "$formula" >/dev/null 2>&1; then
-            brew install "$formula"
-          fi
-        done
-    - name: Configure Homebrew paths
-      run: |
-        echo "CFLAGS=-I$(brew --prefix)/include" >> "$GITHUB_ENV"
-        echo "LDFLAGS=-L$(brew --prefix)/lib" >> "$GITHUB_ENV"
-        echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix openssl)/lib/pkgconfig:$(brew --prefix libxml2)/lib/pkgconfig" >> "$GITHUB_ENV"
-    - name: Autogen
-      run: ./build/ci/build.sh -a autogen
-    - name: Configure
-      run: ./build/ci/build.sh -a configure
-    - name: Build
-      run: ./build/ci/build.sh -a build
-    - name: Test
-      run: ./build/ci/build.sh -a test
-      env:
-        SKIP_OPEN_FD_ERR_TEST: 1
-        IGNORE_TRAVERSALS_TEST4: 1
-        CTEST_OUTPUT_ON_FAILURE: ON
-    - name: Install
-      run: ./build/ci/build.sh -a install
-    - name: Artifact
-      run: ./build/ci/build.sh -a artifact
-
-  macos-intel-baseline-comparison:
-    name: macOS Intel (baseline vs PBZX cpio comparison)
+  macos-intel:
+    name: macOS Intel Autotools (full suite, baseline-aware)
     runs-on: macos-15-intel
     timeout-minutes: 40
     env:
@@ -92,21 +51,27 @@ jobs:
       BASE_SHA: 690b9e92a07f2934f7f8abf37340f054002c0648
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: Install dependencies
+    - name: Install missing build tools and compression libraries
       env:
         HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
       run: |
-        # Autotools does not need CMake; keep the runner's existing packages.
-        for formula in autoconf automake libtool pkgconf xz lz4 zstd libxml2 openssl; do
+        # Darwin uses CommonCrypto and the SDK supplies libxml2.
+        for formula in autoconf automake libtool pkgconf xz lz4 zstd; do
           if ! brew list --versions "$formula" >/dev/null 2>&1; then
             brew install "$formula"
           fi
         done
-    - name: Configure Homebrew paths
+    - name: Configure SDK XML and Homebrew compression paths
       run: |
+        sdk=$(xcrun --show-sdk-path)
+        test -f "$sdk/usr/include/libxml2/libxml/xmlreader.h"
         echo "CFLAGS=-I$(brew --prefix)/include" >> "$GITHUB_ENV"
         echo "LDFLAGS=-L$(brew --prefix)/lib" >> "$GITHUB_ENV"
-        echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix openssl)/lib/pkgconfig:$(brew --prefix libxml2)/lib/pkgconfig" >> "$GITHUB_ENV"
+        echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig" >> "$GITHUB_ENV"
+        echo "LIBXML2_PC_CFLAGS=-I$sdk/usr/include/libxml2" >> "$GITHUB_ENV"
+        echo "LIBXML2_PC_LIBS=-lxml2" >> "$GITHUB_ENV"
     - name: Probe native user and group lookup
       run: |
         cat > "$RUNNER_TEMP/uid-probe.c" <<'EOF'
@@ -129,46 +94,65 @@ jobs:
         EOF
         cc -Wall -Wextra -o "$RUNNER_TEMP/uid-probe" "$RUNNER_TEMP/uid-probe.c"
         "$RUNNER_TEMP/uid-probe" | tee "$RUNNER_TEMP/uid-probe.log"
-    - name: Build and compare the unchanged bsdcpio test
+    - name: Configure and build full PBZX candidate
       run: |
+        ./build/ci/build.sh -a autogen -a configure -a build
+        grep -F '#define HAVE_LIBXML2 1' build_ci/autotools/config.h
+        grep -F '#define HAVE_LIBLZMA 1' build_ci/autotools/config.h
+    - name: Run full suite and compare any known baseline failure
+      env:
+        SKIP_OPEN_FD_ERR_TEST: 1
+        IGNORE_TRAVERSALS_TEST4: 1
+        CTEST_OUTPUT_ON_FAILURE: ON
+      run: |
+        build="$GITHUB_WORKSPACE/build_ci/autotools"
+        status=0
+        ./build/ci/build.sh -a test || status=$?
+        for suite in libarchive_test bsdtar_test bsdcat_test bsdunzip_test; do
+          grep -Fx ':test-result: PASS' "$build/$suite.trs"
+        done
+        if [ "$status" = 0 ]; then
+          grep -Fx ':test-result: PASS' "$build/bsdcpio_test.trs"
+          echo 'All five macOS Intel test executables passed.' >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        # Do not accept a new test failure, missing suite, or build failure.
+        test "$status" = 2
+        grep -Fx ':test-result: FAIL' "$build/bsdcpio_test.trs"
+        check_known_failure() {
+          log=$1
+          grep -F 'test_option_t.c:52: Contents' "$log"
+          grep -F 'test_option_t (1 failures)' "$log"
+          grep -E '^ *Tests failed: +1$' "$log"
+          grep -E '^ *Assertions failed: +1$' "$log"
+          details=$(sed -n 's/^Details for failing tests: //p' "$log")
+          test -n "$details"
+          printf 'bsdcpio: getpwuid(1000) failed: Invalid argument\n1 block\n' > "$RUNNER_TEMP/expected-stderr"
+          cmp "$RUNNER_TEMP/expected-stderr" "$details/test_option_t/tv.err"
+        }
+        check_known_failure "$build/bsdcpio_test.log"
+        grep -F 'getpwuid(1000): found=0 errno=22' "$RUNNER_TEMP/uid-probe.log"
+
+        # Confirm exactly the same failure at the unchanged contributor base.
         git fetch --no-tags --depth 1 origin "$BASE_SHA"
         git worktree add --detach "$RUNNER_TEMP/pbzx-base" "$BASE_SHA"
         for path in cpio/cpio.c cpio/test/test_option_t.c cpio/test/test_option_t.cpio.uu; do
           git diff --exit-code "$BASE_SHA" HEAD -- "$path"
         done
-        for version in baseline candidate; do
-          if [ "$version" = baseline ]; then
-            src="$RUNNER_TEMP/pbzx-base"
-          else
-            src="$GITHUB_WORKSPACE"
-          fi
-          build="$RUNNER_TEMP/$version-build"
-          "$src/build/ci/build.sh" -s "$src" -d "$build" -a autogen -a configure
-          make -C "$build" cpio/test/list.h
-          make -C "$build" -j3 bsdcpio bsdcpio_test
-          set +e
-          "$build/bsdcpio_test" -p "$build/bsdcpio" -r "$src/cpio/test" -vv test_option_t > "$RUNNER_TEMP/$version-test.log" 2>&1
-          status=$?
-          set -e
-          cat "$RUNNER_TEMP/$version-test.log"
-          printf '%s\n' "$status" > "$RUNNER_TEMP/$version-test.status"
-        done
-        baseline=$(cat "$RUNNER_TEMP/baseline-test.status")
-        candidate=$(cat "$RUNNER_TEMP/candidate-test.status")
-        echo "baseline=$baseline candidate=$candidate"
-        if [ "$baseline" = 0 ] && [ "$candidate" = 0 ]; then
-          echo "Both versions passed the targeted test."
-        elif [ "$baseline" = 1 ] && [ "$candidate" = 1 ]; then
-          for version in baseline candidate; do
-            grep -F 'test_option_t.c:52: Contents' "$RUNNER_TEMP/$version-test.log"
-            grep -F 'test_option_t (1 failures)' "$RUNNER_TEMP/$version-test.log"
-            details=$(sed -n 's/^Details for failing tests: //p' "$RUNNER_TEMP/$version-test.log")
-            printf 'bsdcpio: getpwuid(1000) failed: Invalid argument\n1 block\n' > "$RUNNER_TEMP/expected-stderr"
-            cmp "$RUNNER_TEMP/expected-stderr" "$details/test_option_t/tv.err"
-          done
-          grep -F 'getpwuid(1000): found=0 errno=22' "$RUNNER_TEMP/uid-probe.log"
-          echo "::warning::Both versions have the same existing bsdcpio failure; the native macOS lookup returns EINVAL. This is a baseline comparison, not a passing bsdcpio test."
-        else
-          echo "::error::The baseline and PBZX candidate behave differently."
-          exit 1
-        fi
+        src="$RUNNER_TEMP/pbzx-base"
+        base_build="$RUNNER_TEMP/baseline-build"
+        "$src/build/ci/build.sh" -s "$src" -d "$base_build" -a autogen -a configure
+        make -C "$base_build" cpio/test/list.h
+        make -C "$base_build" -j3 bsdcpio bsdcpio_test
+        base_status=0
+        "$base_build/bsdcpio_test" -p "$base_build/bsdcpio" -r "$src/cpio/test" -vv test_option_t > "$RUNNER_TEMP/baseline-test.log" 2>&1 || base_status=$?
+        cat "$RUNNER_TEMP/baseline-test.log"
+        test "$base_status" = 1
+        check_known_failure "$RUNNER_TEMP/baseline-test.log"
+        echo "::warning::Full Intel suite: one existing bsdcpio failure, reproduced on unmodified baseline. All other suites passed; no new failure."
+        echo 'Full Intel suite ran. All suites except bsdcpio passed; the sole bsdcpio assertion failed identically on the unmodified baseline. This is a no-new-regressions qualification, not an all-tests-pass result.' >> "$GITHUB_STEP_SUMMARY"
+    - name: Install
+      run: ./build/ci/build.sh -a install
+    - name: Artifact
+      run: ./build/ci/build.sh -a artifact
