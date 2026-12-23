@@ -42,8 +42,8 @@ jobs:
       run: ./build/ci/build.sh -a artifact
 
   macos-arm:
-    name: macOS 15 (autotools, ARM64)
-    runs-on: macos-15
+    name: macOS 26 (autotools, ARM64)
+    runs-on: macos-26
     timeout-minutes: 40
     env:
       BS: autotools
